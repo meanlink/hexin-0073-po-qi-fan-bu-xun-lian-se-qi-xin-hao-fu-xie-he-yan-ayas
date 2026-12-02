@@ -23,6 +23,6 @@ def report(code: str, _user=Depends(allow())):
 
 
 @router.post("/{code}/witness", status_code=201)
-def confirm_visual_order(code: str, form: WitnessForm, user=Depends(allow("admin"))):
+def confirm_visual_order(code: str, form: WitnessForm, user=Depends(allow("teacher"))):
     with transaction() as conn:
         return present(conn, code, form, user["username"])

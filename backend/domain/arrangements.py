@@ -1,7 +1,11 @@
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
+from psycopg.types.json import Jsonb
 
 from core.errors import DomainError
 from domain.catalog import cards, scene
+from domain.covers import SIDES, side_views
 
 
 class Placement(BaseModel):
@@ -9,6 +13,7 @@ class Placement(BaseModel):
     flag_code: str = Field(pattern=r"^[A-Z][A-Z0-9-]{2,23}$")
     left_cm: int = Field(ge=0, le=115)
     right_cm: int = Field(ge=5, le=120)
+    layer: Literal["front", "back"] = "front"
 
 
 class LayoutForm(BaseModel):
@@ -24,6 +29,14 @@ def active(conn, code):
     return item
 
 
+def layered(pieces):
+    return [
+        {"flag_code": piece.flag_code, "left_cm": piece.left_cm,
+         "right_cm": piece.right_cm, "layer": piece.layer}
+        for piece in pieces
+    ]
+
+
 def arrange(conn, code, form, actor):
     item = scene(conn, code, lock=True)
     marks = {card["code"] for card in cards(conn, item["deck_code"])}
@@ -34,13 +47,19 @@ def arrange(conn, code, form, actor):
         raise DomainError(409, "Every flag footprint must span at least five model units")
     if any(first.left_cm >= second.left_cm for first, second in zip(form.placements, form.placements[1:])):
         raise DomainError(409, "Presentation order must follow increasing left markers")
+    if any(
+        min(high.right_cm, low.right_cm) > max(high.left_cm, low.left_cm)
+        for high in form.placements for low in form.placements
+        if high.flag_code < low.flag_code and high.layer == low.layer
+    ):
+        raise DomainError(409, "Flags sharing one layer must not overlap")
     prior = conn.execute(
         "SELECT * FROM presentation_turns WHERE scene_code=%s AND active", (code,),
     ).fetchone()
     turn = 1
     if prior:
-        if conn.execute("SELECT 1 FROM witnessed_views WHERE turn_id=%s", (prior["id"],)).fetchone():
-            raise DomainError(409, "A witnessed flag layout is sealed")
+        if prior["sealed_at"] is not None:
+            raise DomainError(409, "A sealed flag layout is locked")
         turn = prior["revision"] + 1
         conn.execute("UPDATE presentation_turns SET active=false WHERE id=%s", (prior["id"],))
     current = conn.execute(
@@ -49,12 +68,30 @@ def arrange(conn, code, form, actor):
     ).fetchone()
     with conn.cursor() as cursor:
         cursor.executemany(
-            """INSERT INTO visible_panels (turn_id,deck_code,ordinal,flag_code,left_cm,right_cm)
-               VALUES (%s,%s,%s,%s,%s,%s)""",
-            [(current["id"], item["deck_code"], n, piece.flag_code, piece.left_cm, piece.right_cm)
+            """INSERT INTO visible_panels (turn_id,deck_code,ordinal,flag_code,left_cm,right_cm,layer)
+               VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+            [(current["id"], item["deck_code"], n, piece.flag_code, piece.left_cm, piece.right_cm, piece.layer)
              for n, piece in enumerate(form.placements, 1)],
         )
-    return current
+    carried = carry_witnesses(conn, prior, current, side_views(layered(form.placements))) if prior else []
+    return {**current, "carried_witnesses": carried}
+
+
+def carry_witnesses(conn, prior, current, views):
+    kept = []
+    for side in SIDES:
+        witness = conn.execute(
+            "SELECT * FROM side_witnesses WHERE turn_id=%s AND side=%s", (prior["id"], side),
+        ).fetchone()
+        if witness is None or witness["read_flags"] != views[side]["visible"]:
+            continue
+        kept.append(conn.execute(
+            """INSERT INTO side_witnesses (turn_id,side,teacher,read_flags,signed_at,carried_from)
+               VALUES (%s,%s,%s,%s,%s,%s) RETURNING *""",
+            (current["id"], side, witness["teacher"], Jsonb(witness["read_flags"]),
+             witness["signed_at"], witness["carried_from"] or prior["id"]),
+        ).fetchone())
+    return kept
 
 
 def mounted(conn, turn_id):
